@@ -75,6 +75,11 @@ p{margin:0}
 .pill.acc{background:var(--accent-soft);color:var(--accent)}
 .pill.duo{background:var(--p-purple);color:#fff;font-weight:600;display:inline-flex;align-items:center;gap:4px}
 .pill.duo svg{width:12px;height:12px}
+.card.pilah.has-change{border-color:var(--p-purple);box-shadow:inset 3px 0 0 var(--p-purple)}
+.suggest{color:var(--accent);background:var(--accent-soft);border-radius:8px;padding:8px 10px}
+.duo-toggle{justify-content:center;min-height:44px}
+.duo-toggle[aria-pressed="true"]{background:color-mix(in srgb,var(--p-aqua) 22%,var(--card));border-color:var(--p-purple);color:var(--ink)}
+.duo-toggle:disabled{opacity:.5}
 .banner{border-radius:var(--r-sm);padding:10px 12px;font-size:13px;background:var(--warn-soft);color:var(--warn);display:flex;gap:10px;align-items:flex-start;justify-content:space-between}
 .banner.info{background:var(--accent-soft);color:var(--accent)}
 .banner .link{color:inherit;text-decoration:underline}
@@ -236,7 +241,9 @@ const S = {
   // Wanda's view: she reads only rows marked Beban Bersama, synced by Otta's page into the artifact db.
   role: 'owner', db: null, preview: false,
   partner: null, pState: 'idle', pErr: null, pMonth: null,
-  sync: { status: 'idle', at: null, count: 0, err: null }
+  sync: { status: 'idle', at: null, count: 0, err: null },
+  // Pilah: rows already checked + merchant rules Otta asked to remember (artifact db, owner-only).
+  reviewed: new Set(), rules: {}, pilahLoaded: false, pick: {}, skipped: new Set(), pilahBusy: null
 };
 
 /* ---------- helpers ---------- */
@@ -431,8 +438,10 @@ async function loadAll(refresh){
   if (!S.loadedAt || refresh) S.loadedAt = Date.now();
   S.mode = 'live';
   if (!S.month) S.month = mkey(today());
+  S._stats = null; S.pilahOrder = null;
   render();
   syncPartner();
+  loadPilahStore();
 }
 function errCopy(e){
   const code = e && e.code;
@@ -503,7 +512,7 @@ function localTx(d){
   const cat = catInfo(d.kat) || { arah:'Keluar', sifat:'Variabel' };
   return { row:null, pending:true, date:d.date, time:d.time || '', src:SOURCE_TAG, arah:cat.arah, kat:d.kat, sifat:cat.sifat, konteks:d.konteks || 'Pribadi', ket:d.ket, nominal:Math.round(d.nominal), shared:!!d.shared, porsi:d.shared ? d.nominal * S.porsi : 0 };
 }
-async function saveEdit(t, patch){
+async function saveEdit(t, patch, opts = {}){
   const cat = catInfo(patch.kat) || { arah:t.arah, sifat:t.sifat };
   const next = { ...t, ...patch, arah:cat.arah, sifat:cat.sifat };
   if (S.mode === 'sample') { Object.assign(t, next); toast('Mode contoh: perubahan tidak dikirim'); return true; }
@@ -512,14 +521,13 @@ async function saveEdit(t, patch){
     const check = await S.mcp.callTool(SRV, 'get_values', { spreadsheetId:SHEET_ID, range:`Transaksi!A${t.row}:L${t.row}` }, { cache:false });
     const r = (payloadOf(check).values || [])[0] || [];
     const same = normDate(r[0]) === t.date && String(r[8] ?? '').trim() === t.ket && Math.round(num(r[9])) === Math.round(t.nominal);
-    if (!same) { toast('Baris di sheet sudah bergeser. Memuat ulang…'); await loadAll(true); return false; }
+    if (!same) { if (opts.quiet) return 'shifted'; toast('Baris di sheet sudah bergeser. Memuat ulang…'); await loadAll(true); return false; }
     const vals = [next.arah, next.kat, next.sifat, next.konteks, next.ket, Math.round(next.nominal), !!next.shared];
     let range = `Transaksi!E${t.row}:K${t.row}`;
     if (t.src === SOURCE_TAG) { vals.push(next.shared ? Math.round(next.nominal * S.porsi) : ''); range = `Transaksi!E${t.row}:L${t.row}`; }
     await S.mcp.callTool(SRV, 'update_values', { spreadsheetId:SHEET_ID, range, values:[vals] }, { cache:false });
     Object.assign(t, next);
-    toast('Sheet diperbarui');
-    syncPartner();
+    if (!opts.quiet) { toast('Sheet diperbarui'); syncPartner(); }
     S.mcp.invalidate(SRV, 'get_values').catch(() => {});
     return true;
   } catch (e) {
@@ -744,7 +752,8 @@ function viewHome(){
     <button class="go" type="submit" aria-label="Uraikan">${ICON.send}</button>
   </form>
   ${usual.length ? `<div class="stack" style="gap:8px"><span class="label">Biasanya jam segini</span><div class="chips">${usual.map((u,i) => `<button class="chip" data-act="again" data-u="${i}">${glyph(u.kat, true)}${esc(u.ket)} · ${rpShort(u.nominal)}</button>`).join('')}</div></div>` : ''}
-  ${unclear.length ? `<div class="banner"><span><b>${unclear.length} transaksi belum jelas</b> sejak ${monthLabel(addMonths(k,-1))}. Beresin kategorinya biar rata-rata dan runway akurat.</span><button class="link" data-act="go-unclear">Pilah</button></div>` : ''}
+  ${pilahBanner()}
+  ${!pilahQueue().length && unclear.length ? `<div class="banner"><span><b>${unclear.length} transaksi belum jelas</b> sejak ${monthLabel(addMonths(k,-1))}. Beresin kategorinya biar rata-rata dan runway akurat.</span><button class="link" data-act="go-unclear">Pilah</button></div>` : ''}
   ${mism.length ? `<div class="banner"><span><b>${mism.length} baris arahnya tidak cocok</b> dengan kategori di Pengaturan${mismSum ? `, ${rpShort(mismSum)} ikut kehitung pengeluaran` : ''}. Contoh: Bayar CC tercatat Keluar, padahal belanja kartunya sudah dihitung satu per satu.</span><button class="link" data-act="go-arah">Cek</button></div>` : ''}
   <section class="card" aria-label="Transaksi">
     <div class="row between"><h2>${todays.length ? 'Hari ini' : 'Terakhir'}</h2><button class="link" data-act="tab" data-tab="riwayat">Semua</button></div>
@@ -1012,6 +1021,153 @@ function viewOnboarding(){
   </div>`;
 }
 
+/* ---------- Pilah: one queue to confirm category + berdua, with suggestions ---------- */
+const PILAH_DAYS = 45;
+const AMBIGUOUS = new Set(['grab', 'gopay', 'gopayid']);
+const mKey = ket => String(ket || '').split(' (')[0].toLowerCase().replace(/^(dana qr(off)?|qris)\s*\*\s*/, '').replace(/\|.*/, '').replace(/[^a-z]/g, '').slice(0, 10);
+const rowKey = t => t.date + '|' + Math.round(t.nominal) + '|' + t.ket;
+
+function loadPilahStore(){
+  if (S.pilahLoaded || S.role !== 'owner') return;
+  const done = (keys, rules) => { S.reviewed = new Set(keys || []); S.rules = rules || {}; S.pilahLoaded = true; S._stats = null; render(); };
+  if (S.db && S.mode === 'live') {
+    Promise.all([S.db.doc('pilah/reviewed').get(), S.db.doc('aturan/merchant').get()])
+      .then(([a, b]) => done(a.exists ? (a.data() || {}).keys : [], b.exists ? (b.data() || {}).rules : {}))
+      .catch(() => done([], {}));
+  } else {
+    let keys = [], rules = {};
+    try { keys = JSON.parse(store.get('reviewed') || '[]'); rules = JSON.parse(store.get('rules') || '{}'); } catch {}
+    done(keys, rules);
+  }
+}
+async function savePilahStore(){
+  const cutoff = ymd(new Date(Date.now() - 120 * 864e5));
+  const keys = [...S.reviewed].filter(k => k.slice(0, 10) >= cutoff);
+  S.reviewed = new Set(keys);
+  if (S.db && S.mode === 'live') {
+    try {
+      await S.db.doc('pilah/reviewed').set({ keys, updatedAt: Date.now() });
+      await S.db.doc('aturan/merchant').set({ rules: S.rules, updatedAt: Date.now() });
+    } catch (e) { toast('Status pilah belum tersimpan (' + ((e && e.code) || 'error') + ')'); }
+  } else {
+    store.set('reviewed', JSON.stringify(keys)); store.set('rules', JSON.stringify(S.rules));
+  }
+}
+/* Provisional rows from email, plus anything still BELUM JELAS, that nobody has confirmed yet. */
+function pilahQueue(){
+  if (!S.pilahLoaded) return [];
+  const since = ymd(new Date(Date.now() - PILAH_DAYS * 864e5));
+  return S.tx.filter(t => t.row && !S.reviewed.has(rowKey(t)) && !S.skipped.has(rowKey(t)) &&
+    ((t.src.startsWith('email') && t.date >= since) || t.kat === UNCLEAR));
+}
+/* Merchant history from confirmed rows only (statement, app, or already checked). */
+function pilahStats(){
+  if (S._stats) return S._stats;
+  const st = {};
+  for (const t of S.tx) {
+    if (t.arah !== 'Keluar' || t.kat === UNCLEAR) continue;
+    if (t.src.startsWith('email') && !S.reviewed.has(rowKey(t))) continue;
+    const k = mKey(t.ket); if (k.length < 3) continue;
+    const m = st[k] || (st[k] = { n:0, shared:0, cats:{} });
+    m.n++; if (t.shared) m.shared++; m.cats[t.kat] = (m.cats[t.kat] || 0) + 1;
+  }
+  return (S._stats = st);
+}
+function suggest(t){
+  const k = mKey(t.ket), rule = S.rules[k], m = pilahStats()[k];
+  let kat = t.kat, katWhy = '';
+  if (rule && rule.kat && catInfo(rule.kat)) { kat = rule.kat; katWhy = 'aturanmu'; }
+  else if (m && !AMBIGUOUS.has(k)) {
+    const [top, n] = Object.entries(m.cats).sort((a, b) => b[1] - a[1])[0] || [];
+    if (top && m.n >= 3 && n / m.n >= 0.6 && top !== t.kat) { kat = top; katWhy = `${n} dari ${m.n} kali ${top}`; }
+  } else if (t.kat === UNCLEAR && AMBIGUOUS.has(k)) { kat = t.nominal <= 30000 ? 'Transport' : 'Makan & Minum'; katWhy = 'tebakan dari nominal'; }
+  const out = catInfo(kat) ? catInfo(kat).arah : t.arah;
+  let shared = t.shared, sharedWhy = '';
+  if (out !== 'Keluar') { shared = false; }
+  else if (rule && typeof rule.shared === 'boolean') { shared = rule.shared; sharedWhy = 'aturanmu'; }
+  else if (m && m.n >= 3 && m.shared / m.n >= 0.7) { shared = true; sharedWhy = `biasanya berdua (${m.shared} dari ${m.n})`; }
+  else if (AMBIGUOUS.has(k) && kat === 'Makan & Minum' && t.nominal >= 80000) { shared = true; sharedWhy = 'pesan makan ≥ Rp80rb biasanya berdua'; }
+  else if (kat === 'Groceries' && t.nominal >= 100000) { shared = true; sharedWhy = 'belanja dapur ≥ Rp100rb biasanya berdua'; }
+  return { kat, shared, katWhy, sharedWhy };
+}
+function pickFor(t){
+  const key = rowKey(t);
+  if (!S.pick[key]) { const g = suggest(t); S.pick[key] = { kat:g.kat, shared:g.shared, remember:false, katWhy:g.katWhy, sharedWhy:g.sharedWhy }; }
+  return S.pick[key];
+}
+function pilahBanner(){
+  const q = pilahQueue();
+  if (!q.length) return '';
+  const changes = q.filter(t => { const p = pickFor(t); return p.kat !== t.kat || p.shared !== t.shared; }).length;
+  return `<div class="banner info"><span><b>${q.length} transaksi perlu dicek</b>${changes ? `, ${changes} dengan saran perubahan` : ''}. Sekali sapu, beres.</span><button class="link" data-act="tab" data-tab="pilah">Pilah</button></div>`;
+}
+function viewPilah(){
+  const changed = t => { const p = pickFor(t); return p.kat !== t.kat || p.shared !== t.shared ? 1 : 0; };
+  const live = pilahQueue();
+  // Order is fixed when the screen opens (suggested changes first), so cards never jump while you edit them.
+  if (!S.pilahOrder) S.pilahOrder = live.map((t, i) => [t, i]).sort((a, b) => changed(b[0]) - changed(a[0]) || a[1] - b[1]).map(x => rowKey(x[0]));
+  const pos = new Map(S.pilahOrder.map((k, i) => [k, i]));
+  const q = live.slice().sort((a, b) => (pos.has(rowKey(a)) ? pos.get(rowKey(a)) : 1e9) - (pos.has(rowKey(b)) ? pos.get(rowKey(b)) : 1e9));
+  S._queue = q;
+  const busy = S.pilahBusy;
+  const head = `${topBar()}${sampleBanner()}${errBanner()}
+  <div class="row between wrap"><h1>Pilah</h1><button class="link" data-act="tab" data-tab="beranda">Selesai</button></div>`;
+  if (!S.pilahLoaded) return head + `<section class="card"><p class="muted">Memuat status pilah…</p></section>`;
+  if (!q.length) return head + `<section class="card"><div class="empty"><b>Semua sudah dicek</b><span>Transaksi baru dari email akan muncul di sini. ${Object.keys(S.rules).length ? Object.keys(S.rules).length + ' aturan tersimpan.' : ''}</span></div></section>`;
+  const changes = q.filter(t => { const p = pickFor(t); return p.kat !== t.kat || p.shared !== t.shared; }).length;
+  return head + `
+  <p class="muted small">${q.length} transaksi belum dicek. Pilihan di tiap kartu sudah diisi saran dari riwayat dan aturanmu; ubah yang salah, lalu simpan.</p>
+  <button class="btn accent wide" data-act="pk-all" ${busy ? 'disabled' : ''}>${busy ? esc(busy) : `Simpan semua (${q.length})${changes ? ` · ${changes} diubah` : ''}`}</button>
+  ${q.map((t, i) => {
+    const p = pickFor(t), dt = parseYMD(t.date);
+    const diffKat = p.kat !== t.kat, diffShared = p.shared !== t.shared;
+    const isOut = (catInfo(p.kat) || {}).arah === 'Keluar';
+    return `<section class="card pilah${diffKat || diffShared ? ' has-change' : ''}" aria-label="${esc(t.ket)}">
+      <div class="row" style="align-items:flex-start">${glyph(p.kat)}
+        <div style="flex:1;min-width:0"><b style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.ket || '(tanpa keterangan)')}</b>
+        <span class="small muted">${HARI[dt.getDay()]}, ${dt.getDate()} ${BLN[dt.getMonth()]}${t.time ? ' · ' + esc(t.time) : ''} ${srcPill(t)}</span></div>
+        <b class="amt num">${rp(t.nominal)}</b>
+      </div>
+      <div class="grid2">
+        <select class="input" id="pk-kat-${i}" data-pk="${i}" aria-label="Kategori">${catOptions(p.kat)}</select>
+        <button class="chip duo-toggle" data-act="pk-shared" data-i="${i}" aria-pressed="${p.shared}" ${isOut ? '' : 'disabled'}>${p.shared ? DUO : 'Bukan berdua'}</button>
+      </div>
+      ${diffKat || diffShared || p.katWhy || p.sharedWhy ? `<p class="small suggest">${[diffKat ? `Kategori jadi <b>${esc(p.kat)}</b> (dari ${esc(t.kat)})${p.katWhy ? ' · ' + esc(p.katWhy) : ''}` : '', diffShared ? (p.shared ? 'Ditandai berdua' : 'Tanda berdua dilepas') + (p.sharedWhy ? ' · ' + esc(p.sharedWhy) : '') : (p.sharedWhy && p.shared ? esc(p.sharedWhy) : '')].filter(Boolean).join('<br>')}</p>` : ''}
+      <div class="row between wrap">
+        <label class="check small"><input type="checkbox" id="pk-rem-${i}" data-pkrem="${i}" ${p.remember ? 'checked' : ''}> Ingat untuk “${esc(t.ket.split(' (')[0].replace(/^DANA QR(OFF)? \* /i, '').slice(0, 22))}”</label>
+        <div class="row" style="gap:6px"><button class="btn ghost" style="min-height:38px;padding:8px 14px" data-act="pk-skip" data-i="${i}" ${busy ? 'disabled' : ''}>Nanti</button><button class="btn" style="min-height:38px;padding:8px 14px" data-act="pk-save" data-i="${i}" ${busy ? 'disabled' : ''}>Simpan</button></div>
+      </div>
+    </section>`;
+  }).join('')}`;
+}
+/* Save one card: write to the sheet only if something changed, then mark it checked. */
+async function pilahSaveOne(t, p){
+  const key = rowKey(t);
+  if (p.remember) { const k = mKey(t.ket); if (k.length >= 3) S.rules[k] = { kat: p.kat, shared: p.shared, contoh: t.ket.slice(0, 40) }; }
+  if (p.kat !== t.kat || p.shared !== t.shared) {
+    const ok = await saveEdit(t, { kat:p.kat, konteks:t.konteks, shared:p.shared }, { quiet:true });
+    if (ok !== true) return ok === 'shifted' ? 'shifted' : 'failed';
+  }
+  S.reviewed.add(rowKey(t));
+  delete S.pick[key];
+  return 'ok';
+}
+async function pilahRun(list){
+  if (S.pilahBusy) return;
+  let done = 0, changed = 0, shifted = 0, failed = 0;
+  for (const t of list) {
+    S.pilahBusy = `Menyimpan ${done + 1}/${list.length}…`; render();
+    const p = pickFor(t), wasChange = p.kat !== t.kat || p.shared !== t.shared;
+    const r = await pilahSaveOne(t, p);
+    if (r === 'ok') { done++; if (wasChange) changed++; } else if (r === 'shifted') { shifted++; break; } else { failed++; break; }
+  }
+  S.pilahBusy = null; S._stats = null;
+  await savePilahStore();
+  if (changed) syncPartner();
+  toast(shifted ? 'Sheet berubah di tengah jalan. Memuat ulang, lalu lanjutkan.' : failed ? `${done} tersimpan, lalu gagal. Coba lagi.` : `${done} dicek${changed ? `, ${changed} diubah di sheet` : ''}`);
+  if (shifted) await loadAll(true); else render();
+}
+
 /* ---------- Wanda's view (shared expenses only) ---------- */
 const hashOf = s => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h.toString(36); };
 
@@ -1183,7 +1339,7 @@ function render(){
   if (S.onboard >= 0) { root.innerHTML = viewOnboarding(); bar.hidden = true; return; }
   if (S.mode === 'loading' && !S.tx.length) { root.innerHTML = viewLoading(); bar.hidden = true; return; }
   if (S.mode === 'error') { root.innerHTML = viewError(); bar.hidden = true; return; }
-  root.innerHTML = S.tab === 'riwayat' ? viewHistory() : S.tab === 'laporan' ? viewReports() : S.tab === 'kas' ? viewKas() : viewHome();
+  root.innerHTML = S.tab === 'pilah' ? viewPilah() : S.tab === 'riwayat' ? viewHistory() : S.tab === 'laporan' ? viewReports() : S.tab === 'kas' ? viewKas() : viewHome();
   bar.hidden = false;
   const tabs = [['beranda','Beranda',ICON.home],['riwayat','Riwayat',ICON.list],['laporan','Laporan',ICON.chart],['kas','Kas',ICON.kas]];
   bar.innerHTML = `<nav aria-label="Navigasi">${tabs.map(([k,l,ic]) => `<button data-act="tab" data-tab="${k}" ${S.tab === k ? 'aria-current="page"' : ''}>${ic}<span>${l}</span></button>`).join('')}<button class="add" data-act="add" aria-label="Tambah transaksi"><span class="plus">${ICON.plus}</span><span>Tambah</span></button></nav>`;
@@ -1290,8 +1446,12 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'pall': S.pAll = true; render(); break;
+    case 'pk-shared': { const t = S._queue && S._queue[+el.dataset.i]; if (t) { const p = pickFor(t); p.shared = !p.shared; p.sharedWhy = ''; render(); } break; }
+    case 'pk-skip': { const t = S._queue && S._queue[+el.dataset.i]; if (t) { S.skipped.add(rowKey(t)); render(); } break; }
+    case 'pk-save': { const t = S._queue && S._queue[+el.dataset.i]; if (t) await pilahRun([t]); break; }
+    case 'pk-all': if (S._queue && S._queue.length) await pilahRun(S._queue.slice()); break;
     case 'perms': try { const p = await window.claude.use('permissions'); if (p) await p.manage(); } catch { toast('Buka menu Permissions artifact ini di claude.ai'); } break;
-    case 'tab': S.tab = el.dataset.tab; if (S.tab !== 'riwayat' && S.hFilter === 'jelas') S.hFilter = 'semua'; try { history.replaceState(null, '', '#' + S.tab); } catch {} render(); window.scrollTo(0, 0); break;
+    case 'tab': S.tab = el.dataset.tab; if (S.tab === 'pilah') S.pilahOrder = null; if (S.tab !== 'riwayat' && S.hFilter === 'jelas') S.hFilter = 'semua'; try { history.replaceState(null, '', '#' + S.tab); } catch {} render(); window.scrollTo(0, 0); break;
     case 'month': S.month = addMonths(S.month, +el.dataset.d); render(); break;
     case 'hfilter': S.hFilter = el.dataset.f; render(); break;
     case 'go-unclear': S.tab = 'riwayat'; S.hFilter = 'jelas'; render(); window.scrollTo(0, 0); break;
@@ -1346,6 +1506,11 @@ document.addEventListener('click', async e => {
 });
 document.addEventListener('change', e => {
   const t = e.target;
+  if (t.dataset && t.dataset.pk != null && S._queue) {
+    const row = S._queue[+t.dataset.pk]; if (row) { const p = pickFor(row); p.kat = t.value; p.katWhy = ''; const a = (catInfo(p.kat) || {}).arah; if (a && a !== 'Keluar') p.shared = false; render(); }
+    return;
+  }
+  if (t.dataset && t.dataset.pkrem != null && S._queue) { const row = S._queue[+t.dataset.pkrem]; if (row) pickFor(row).remember = t.checked; return; }
   if (!S.sheet) return;
   if (t.id === 'e-kat') { S.sheet.kat = t.value; renderSheet(); }
   if (t.id === 'e-shared') { S.sheet.shared = t.checked; renderSheet(); }
@@ -1367,11 +1532,11 @@ document.addEventListener('submit', e => {
   }
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.sheet) closeSheet(); });
-window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (['beranda','riwayat','laporan','kas'].includes(h)) { S.tab = h; render(); } });
+window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (['beranda','riwayat','laporan','kas','pilah'].includes(h)) { S.tab = h; render(); } });
 
 /* ---------- boot ---------- */
 const h0 = location.hash.slice(1);
-if (['beranda','riwayat','laporan','kas'].includes(h0)) S.tab = h0;
+if (['beranda','riwayat','laporan','kas','pilah'].includes(h0)) S.tab = h0;
 S.month = mkey(today());
 render();
 (async () => {
